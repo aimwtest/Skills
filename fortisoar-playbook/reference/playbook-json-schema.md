@@ -1065,8 +1065,10 @@ look it up in their FortiSOAR instance.
 ## 10. Positioning (visual layout)
 
 - `top` / `left` are **strings** (e.g. `"40"`), not numbers.
-- Convention: Start at `top:"40", left:"40"`. Subsequent steps flow rightward
-  (`left += 400`) and downward (`top += 200`).
+- Designer grid used by the official playbooks: `left = 125 + 175 × column`,
+  `top = 30 + 135 × row` (Start at `top:"30", left:"125"`). Main flow down one
+  column, branches in columns to the right, no two steps on one position.
+  (Older guidance here said `40/40`, `+400/+200`; it imports, but is not the grid.)
 - WorkflowGroup also has `height` and `width` (strings).
 - Coordinates can grow large for wide playbooks (e.g. `left:"1750"`).
 

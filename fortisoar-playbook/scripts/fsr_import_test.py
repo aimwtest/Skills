@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Import a generated playbook into a FortiSOAR instance and (optionally) execute a test plan.
 
-Flow verified against a live FortiSOAR 7.6.1 instance:
+Flow verified against a live FortiSOAR 8.0.1 instance:
   1. import  : POST /api/3/workflow_collections (collection shell)
                POST /api/3/workflows with nested steps/routes (whole playbook in one call)
                NOTE: the import-wizard endpoints (/api/import/, import_jobs) acknowledge
@@ -34,13 +34,23 @@ Test plan JSON shape:
   "module": "alerts",
   "record_data": { ... },                       // synthetic record to create
   "existing_record": "/api/3/alerts/<uuid>",    // OR use an existing record
+                                                // (neither: run without a record)
   "params": { ... },                            // extra trigger payload fields
   "success_criteria": [
     {"type": "job_status",  "equals": "finished"},
-    {"type": "step_status", "step": "Enrich IOC", "equals": "success"},
+    {"type": "step_status", "step": "Enrich IOC", "equals": "finished"},   // or "skipped"
+    {"type": "step_output", "step": "Enrich IOC", "path": "data.av_cate",
+     "equals": "EICAR_TEST_FILE"},              // or "contains": x; neither = not empty
     {"type": "record_field", "field": "status", "equals": "/api/3/picklists/<uuid>"}
   ]
 }
+step_output reads the step's result (connector steps: {data, status, message};
+Set Variable: the variables it set). Prefer it over job_status — a run can finish
+green having done nothing.
+
+Exit codes: 0 all criteria passed; 1 a criterion failed (or import/trigger error);
+2 the run stopped unfinished (e.g. 'awaiting' a Manual Input) — the script lists
+the steps it never reached.
 """
 
 import argparse
@@ -226,18 +236,92 @@ def poll_execution(client, task_id, timeout_s=120, interval_s=4):
     return None, []
 
 
-def evaluate_criteria(plan, wf_entry, entries, record_after):
+_MISSING = object()
+
+
+def norm_step(name):
+    return re.sub(r"[\s_]+", "_", (name or "").strip().lower())
+
+
+def run_incomplete(status):
+    """A run that stopped without finishing or failing, e.g. 'awaiting' a Manual Input."""
+    return status is not None and status != "finished" and not re.search(r"fail|error", status)
+
+
+def fetch_step_runs(client, wf_entry, wanted):
+    """{step name: {"status", "result"}} for the run; results only for steps in `wanted`.
+
+    Live 8.0.1 shapes: GET /api/wf/api/workflows/<id>/ -> steps[{name, status, @id}]
+    with @id "/wf/api/steps/<n>/"; GET /api<@id> -> result ({data, status, message}
+    for connectors).
+    """
+    run_id = (wf_entry or {}).get("@id", "").rstrip("/").split("/")[-1]
+    if not run_id:
+        return {}
+    status, data = client.get(f"/api/wf/api/workflows/{run_id}/?format=json")
+    if status != 200 or not isinstance(data, dict):
+        return {}
+    wanted = {norm_step(w) for w in wanted}
+    runs = {}
+    for st in data.get("steps") or []:
+        result = None
+        if norm_step(st.get("name")) in wanted:
+            s2, d2 = client.get(f"/api{st.get('@id', '')}?format=json")
+            result = d2.get("result") if s2 == 200 and isinstance(d2, dict) else None
+        runs[st.get("name")] = {"status": st.get("status"), "result": result}
+    return runs
+
+
+def unreached_steps(playbook_step_names, step_runs):
+    seen = {norm_step(n) for n in step_runs}
+    return [n for n in playbook_step_names if norm_step(n) not in seen]
+
+
+def resolve_path(obj, path):
+    for part in [p for p in (path or "").split(".") if p]:
+        if isinstance(obj, dict) and part in obj:
+            obj = obj[part]
+        elif isinstance(obj, list) and part.isdigit() and int(part) < len(obj):
+            obj = obj[int(part)]
+        else:
+            return _MISSING
+    return obj
+
+
+def evaluate_criteria(plan, wf_entry, step_runs, record_after):
+    status = (wf_entry or {}).get("status")
+    incomplete = run_incomplete(status)
+    runs = {norm_step(k): v for k, v in (step_runs or {}).items()}
     results = []
     for crit in plan.get("success_criteria", []):
         ctype, ok, detail = crit.get("type"), None, ""
+        step_run = runs.get(norm_step(crit.get("step")))
         if ctype == "job_status":
-            actual = (wf_entry or {}).get("status")
-            ok = (actual == crit.get("equals"))
-            detail = f"job status = {actual!r} (expected {crit.get('equals')!r})"
+            if incomplete:
+                detail = f"job status = {status!r} — run did not complete (see INCOMPLETE)"
+            else:
+                ok = (status == crit.get("equals"))
+                detail = f"job status = {status!r} (expected {crit.get('equals')!r})"
+        elif ctype in ("step_status", "step_output") and step_run is None:
+            ok = None if incomplete else False
+            detail = f"step '{crit.get('step')}' never ran"
         elif ctype == "step_status":
-            blob = json.dumps(entries)
-            ok = crit.get("step") in blob and crit.get("equals", "success") in blob
-            detail = f"step '{crit.get('step')}' status '{crit.get('equals')}' in execution log"
+            want = crit.get("equals", "finished")
+            want = "finished" if want == "success" else want
+            ok = (step_run["status"] == want)
+            detail = f"step '{crit.get('step')}' status = {step_run['status']!r} (expected {want!r})"
+        elif ctype == "step_output":
+            val = resolve_path(step_run.get("result"), crit.get("path"))
+            if "equals" in crit:
+                ok, how = (val == crit["equals"]), f"== {crit['equals']!r}"
+            elif "contains" in crit:
+                hay = val if isinstance(val, (list, dict)) else str(val)
+                ok, how = (val is not _MISSING and crit["contains"] in hay), f"contains {crit['contains']!r}"
+            else:
+                ok, how = (val is not _MISSING and val not in (None, "", [], {})), "not empty"
+            shown = "<missing>" if val is _MISSING else json.dumps(val, default=str)[:120]
+            detail = (f"step '{crit.get('step')}' output {crit.get('path') or '(result)'} = "
+                      f"{shown} (expected {how})")
         elif ctype == "record_field":
             actual = (record_after or {}).get(crit.get("field"))
             ok = (actual == crit.get("equals"))
@@ -344,15 +428,16 @@ def main():
 
     created_record_iri = None
     results = []
+    incomplete = False
 
     # --- 2. execute test plan ---------------------------------------------------
     if plan:
+        record_uuid = None
         if plan.get("existing_record"):
             record_uuid = plan["existing_record"].rstrip("/").split("/")[-1]
-            created_record_iri = None
-        else:
+        elif plan.get("record_data") is not None:
             created_record_iri, record_uuid = create_test_record(
-                client, plan.get("module", "alerts"), plan.get("record_data", {}))
+                client, plan.get("module", "alerts"), plan["record_data"])
             print(f"  test record created: {created_record_iri}")
 
         print(f"  triggering workflow (trigger type: {plan.get('trigger')}) ...")
@@ -371,8 +456,11 @@ def main():
             if status != 200:
                 record_after = None
 
+        wanted = [c.get("step") for c in plan.get("success_criteria", []) if c.get("type") == "step_output"]
+        step_runs = fetch_step_runs(client, wf_entry, wanted)
+
         print("\n=== TEST RESULTS ===")
-        results = evaluate_criteria(plan, wf_entry, entries, record_after)
+        results = evaluate_criteria(plan, wf_entry, step_runs, record_after)
         failed = 0
         for ok, ctype, detail in results:
             mark = "PASS" if ok else ("FAIL" if ok is False else "SKIP")
@@ -380,6 +468,19 @@ def main():
                 failed += 1
             print(f"  [{mark}] {ctype}: {detail}")
         print(f"\n{len(results) - failed}/{len(results)} criteria passed")
+
+        run_status = (wf_entry or {}).get("status")
+        if run_incomplete(run_status):
+            incomplete = True
+            wf_doc = next((w for c in doc.get("data", []) for w in c.get("workflows", [])
+                           if w.get("uuid") == wf_uuid), {})
+            names = [s.get("name") for s in wf_doc.get("steps", [])]
+            print(f"\n=== INCOMPLETE: run is {run_status!r}, not finished ===")
+            print(f"  reached      : {', '.join(n for n in step_runs) or '(none)'}")
+            print(f"  never reached: {', '.join(unreached_steps(names, step_runs)) or '(none)'}")
+            print("  A Manual Input cannot be resumed over the API (PUT returns 200, the run stays")
+            print("  awaiting). Ask the user to complete it once in the GUI; do NOT report the")
+            print("  playbook as end-to-end tested.")
 
     # --- cleanup -----------------------------------------------------------------
     if args.cleanup:
@@ -389,6 +490,8 @@ def main():
 
     if plan and any(ok is False for ok, _, _ in results):
         sys.exit(1)
+    if incomplete:
+        sys.exit(2)
 
 
 if __name__ == "__main__":

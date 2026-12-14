@@ -8,7 +8,7 @@ Config resolution precedence (highest first):
   2. Environment variables FORTISOAR_HOST / FORTISOAR_API_KEY
   3. <cwd>/.fortisoar/config.json  {"host": "...", "api_key": "...", "environment": "dev"}
 
-NOTE on endpoints: FortiSOAR 7.6.x exposes interactive Swagger docs at
+NOTE on endpoints: FortiSOAR (verified 8.0.1) exposes interactive Swagger docs at
 https://<host>/swagger — if a candidate endpoint below 404s against your
 instance, check Swagger and update the CANDIDATES list in the calling script.
 """

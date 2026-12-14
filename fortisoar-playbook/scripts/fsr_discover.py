@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fsr_common import (CONFIG_DIR, PROFILE_FILE, ConfigError, FSRClient,
                         die, extract_items, load_config, try_candidates)
 
-# Verified against a live FortiSOAR 7.6.1 instance:
+# Verified against a live FortiSOAR 8.0.1 instance:
 #   connectors : GET /api/integration/connectors/ (paginated via ?page=N)
 #   configs    : GET /api/integration/configuration/ (config_id = the UUID a
 #                playbook step's `config` needs; status = health; connector =

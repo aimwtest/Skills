@@ -2,7 +2,7 @@
 """Static validator for FortiSOAR playbook JSON (automates the SKILL.md Step 4 checklist).
 
 Usage:
-  python3 fsr_validate.py <playbook.json> [--profile .fortisoar/instance-profile.json]
+  python3 fsr_validate.py <playbook.json> [--profile .fortisoar/instance-profile.json] [--strict]
 
 Checks (ERROR = will break import/execution; WARN = likely problem):
   JSON validity, unique UUIDs, triggerStep, route integrity, reachability,
@@ -11,7 +11,25 @@ Checks (ERROR = will break import/execution; WARN = likely problem):
   connector operation/params vs connector-operations.md catalog,
   and (if --profile given) installed connector / version / config-UUID binding.
 
-Exit code 1 if any ERROR, else 0.
+  v2.9 runtime checks (silent failures — import fine, run green, do nothing);
+  each message ends in a [tag]. Adapted from git-Jimit/fortisoar-playbook-builder
+  (MIT, (c) 2026 Jimit Patel), reference/validation-checklist.md + pitfalls.md.
+    ERROR: step-name ('?'), find-data, foreach-empty, decision-route, update-shape,
+           find-limit-string, isnull-value, date-epoch (number)
+    WARN : step-name (other punctuation), desc-length, subpb-args, step-ref, cycle,
+           find-limit, date-epoch (timestamp()), vars-result, dead-config, parentstepid,
+           parallel-index, code-banned, code-print, code-aliases, code-unquote,
+           code-whole-record
+  Severities were calibrated against 1,367 official playbooks: no ERROR check
+  fires on official content.
+
+  v2.10 connector binding (verified live on 8.0.1): an empty config ("" / "''" /
+  absent) runs with the connector's default configuration, and a version that is
+  not installed still runs (resolved by name). Both are WARN, not ERROR:
+    WARN : config-default (skipped when the profile shows exactly one, default,
+           config), version-drift
+
+Exit code 1 if any ERROR (or, with --strict, any WARN), else 0.
 """
 
 import argparse
@@ -29,6 +47,10 @@ IRI_RE = re.compile(r"^/api/3/workflow_step_types/([0-9a-f-]{36})$")
 PARENT_TYPE = "ee73e569-2188-43fe-a7f0-1964ba82a4de"
 CYOPS_UTILS_TYPE = "0109f35d-090b-4a2b-bd8a-94cbc3508562"
 EXTERNAL_CONN_TYPE = "0bfed618-0316-11e7-93ae-92361f002671"
+FIND_TYPE = "b593663d-7d13-40ce-a3a3-96dece928770"
+UPDATE_TYPE = "b593663d-7d13-40ce-a3a3-96dece928722"
+REF_TYPE = "74932bdc-b8b6-4d24-88c4-1a4dfbc524f3"
+SETVAR_TYPE = "04d0cf46-b6a8-42c4-8683-60a7eaa69e8f"
 START_TYPES = {  # trigger step types from quickref
     "f414d039-bb0d-4e59-9c39-a8f1e880b18a", "ea155646-3821-4542-9702-b246da430a8d",
     "9300bf69-5063-486d-b3a6-47eb9da24872", "b348f017-9a94-471f-87f8-ce88b6a7ad62",
@@ -133,7 +155,266 @@ def scan_placeholder_iris(obj, path="$"):
         err(f"placeholder IRI at {path}: '{obj}'")
 
 
-def check_workflow(wf, idx, valid_types, catalog, profile):
+# --- v2.9 runtime checks (adapted from git-Jimit/fortisoar-playbook-builder, MIT) ---
+
+STEP_NAME_RE = re.compile(r"^[A-Za-z0-9 _]+$")
+STEP_REF_RE = re.compile(r"vars\.steps\.([A-Za-z0-9_]+)|vars\.steps\[\s*['\"]([^'\"]+)['\"]\s*\]")
+DATE_FIELD_RE = re.compile(r"date|time|seen|dueby|_at$|At$", re.IGNORECASE)
+JINJA_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+PY_STRING_RE = re.compile(r"('''|\"\"\")(?:.|\n)*?\1|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"")
+PY_COMMENT_RE = re.compile(r"#[^\n]*")
+BANNED_BUILTINS = ("set", "any", "all", "enumerate", "sum", "type", "eval", "exec", "open",
+                   "reversed", "map", "filter", "max", "min")
+BANNED_CALL_RE = re.compile(r"(?<![\w.])(" + "|".join(BANNED_BUILTINS) + r")\s*\(|\blambda\b")
+PRINT_RE = re.compile(r"(?<![\w.])print\s*\(")
+ISINSTANCE_LIST_RE = re.compile(r"\bisinstance\s*\([^\n]*?,\s*(?:\([^)\n]*?)?(?<![\w.])list\s*[,)]")
+PRINT_DUMPS_RE = re.compile(r"(?<![\w.])print\s*\(\s*json\.dumps\s*\(")
+ENSURE_ASCII_OFF_RE = re.compile(r"ensure_ascii\s*=\s*False")
+DUNDER_RE = re.compile(r"__\w+__")
+ALIASES_RE = re.compile(r"\btrue\s*,\s*false\s*,\s*null\s*=")
+WHOLE_RECORD_RE = re.compile(
+    r"vars\.input\.records(?:\[\s*\d+\s*\])?(?:\.sourcedata|\[\s*['\"]sourcedata['\"]\s*\])?\s*(?:\||\}\})")
+CONFIG_STEP_RE = re.compile(r"config|setting|constant", re.IGNORECASE)
+
+
+def ref_key(name):
+    """FortiSOAR exposes a step as vars.steps.<name with non-alphanumerics as '_'>."""
+    return re.sub(r"[^A-Za-z0-9_]", "_", name or "")
+
+
+def strings_in(obj):
+    if isinstance(obj, dict):
+        for v in obj.values():
+            yield from strings_in(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from strings_in(v)
+    elif isinstance(obj, str):
+        yield obj
+
+
+def values_of_key(obj, key):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == key:
+                yield v
+            yield from values_of_key(v, key)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from values_of_key(v, key)
+
+
+def iter_filters(filters):
+    for f in filters or []:
+        if isinstance(f, dict):
+            yield f
+            yield from iter_filters(f.get("filters"))
+
+
+def python_tokens(code):
+    """Code with Jinja, string literals and comments removed — what the sandbox parses."""
+    return PY_COMMENT_RE.sub("", PY_STRING_RE.sub("''", JINJA_RE.sub("None", code)))
+
+
+def find_cycle(step_by_uuid, adj):
+    state = {}
+    for root in step_by_uuid:
+        stack = [(root, iter(adj.get(root, [])))]
+        if state.get(root):
+            continue
+        state[root] = 1
+        while stack:
+            node, it = stack[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                state[node] = 2
+                stack.pop()
+            elif nxt in step_by_uuid:
+                if state.get(nxt) == 1:
+                    return step_by_uuid[nxt].get("name", "?")
+                if not state.get(nxt):
+                    state[nxt] = 1
+                    stack.append((nxt, iter(adj.get(nxt, []))))
+    return None
+
+
+def check_code_snippet(label, code):
+    toks = python_tokens(code)
+    banned = sorted({m.group(1) or "lambda" for m in BANNED_CALL_RE.finditer(toks)})
+    missing = [b for b in banned if b != "lambda"]
+    if missing:
+        warn(f"{label}: code snippet uses {missing} — not defined in the sandbox (NameError, "
+             f"verified 8.0.1; use loops / dict-as-set / sorted) [code-banned]")
+    if "lambda" in banned:
+        warn(f"{label}: code snippet uses lambda — works on 8.0.1 but reported rejected on "
+             f"8.0.0; use def [code-banned]")
+    if ISINSTANCE_LIST_RE.search(toks):
+        warn(f"{label}: bare isinstance(x, list) — in the sandbox 'list' is a function, so it "
+             f"raises TypeError (verified 8.0.1); use builtins.list [code-isinstance-list]")
+    if "{{" in code and PRINT_DUMPS_RE.search(toks) and not ENSURE_ASCII_OFF_RE.search(toks):
+        warn(f"{label}: prints json.dumps(...) of rendered data without ensure_ascii=False — "
+             f"emoji become \\ud83d escapes and the step fails with a bare 500 (verified 8.0.1; "
+             f"fine if the data is scrubbed of chars above U+FFFF) [code-ascii]")
+    n_print = len(PRINT_RE.findall(toks))
+    if n_print != 1:
+        warn(f"{label}: code snippet has {n_print} print() calls — exactly one "
+             f"print(json.dumps(...)) is the step output [code-print]")
+    if "{{" in code and not ALIASES_RE.search(code):
+        warn(f"{label}: code snippet renders Jinja but lacks 'true, false, null = True, False, None' "
+             f"(rendered JSON literals raise NameError) [code-aliases]")
+    if "urlencode" in code and re.search(r"\bunquote\s*\(", code):
+        warn(f"{label}: urlencode is decoded with unquote — use unquote_plus "
+             f"(spaces arrive as '+') [code-unquote]")
+    for block in JINJA_RE.findall(code):
+        if WHOLE_RECORD_RE.search(block):
+            warn(f"{label}: whole record / sourcedata rendered into code ({block[:60]}) — pass only "
+                 f"the fields needed (large records fail with a bare 500) [code-whole-record]")
+            break
+
+
+def check_runtime(wf, tag, steps, step_by_uuid, adj, wf_by_uuid):
+    desc = wf.get("description") or ""
+    if len(desc) > 255:
+        warn(f"{tag}: description is {len(desc)} chars — reported as an import failure on 8.0.0, "
+             f"though official content exceeds 255; keep it short [desc-length]")
+
+    cyc = find_cycle(step_by_uuid, adj)
+    if cyc:
+        warn(f"{tag}: route cycle through step '{cyc}' — use do_until / for_each for retries "
+             f"[cycle]")
+
+    known_refs = {ref_key(s.get("name")) for s in steps}
+    find_refs = {ref_key(s.get("name")) for s in steps if s.get("stepType", "").endswith(FIND_TYPE)}
+    parallel_refs = {ref_key(s.get("name")) for s in steps
+                     if isinstance((s.get("arguments") or {}).get("for_each"), dict)
+                     and s["arguments"]["for_each"].get("parallel")}
+
+    for s in steps:
+        name = s.get("name", "?")
+        label = f"{tag}: step '{name}'"
+        st_uuid = iri_uuid(s.get("stepType", ""))
+        args = s.get("arguments") or {}
+        if not isinstance(args, dict):
+            continue
+
+        if "?" in name:
+            err(f"{label}: '?' in a step name is rejected by FortiSOAR [step-name]")
+        elif not STEP_NAME_RE.match(name):
+            warn(f"{label}: punctuation in step name — use letters, digits, spaces and '_' so "
+                 f"vars.steps.<Name> stays predictable [step-name]")
+
+        texts = list(strings_in(args))
+        dunders = sorted({d for t in texts for b in JINJA_RE.findall(t) for d in DUNDER_RE.findall(b)})
+        if dunders:
+            warn(f"{label}: Jinja uses {dunders} — dunder names fail with CS-WF-45 "
+                 f"(verified 8.0.1) [jinja-dunder]")
+        bad_refs = set()
+        for t in texts:
+            for m in STEP_REF_RE.finditer(t):
+                ref = m.group(1) or ref_key(m.group(2))
+                if ref not in known_refs:
+                    bad_refs.add(ref)
+            for ref in find_refs:
+                if re.search(r"vars\.steps\." + ref + r"(?:\s*\|\s*default\([^)]*\))?\s*\)?\s*"
+                             r"(?:\.data\b|\[\s*['\"]data['\"]\s*\])", t):
+                    err(f"{label}: reads vars.steps.{ref}.data — Find Records returns the list "
+                        f"itself, so .data is always empty [find-data]")
+            for ref in parallel_refs:
+                direct = re.search(r"vars\.steps\." + ref + r"\s*\[\s*(?!['\"])", t)
+                aliases = re.findall(r"^\s*(\w+)\s*=.*vars\.steps\." + ref + r"\b", t, re.MULTILINE)
+                if direct or any(re.search(r"\b" + a + r"\s*\[\s*(?!['\"])", t) for a in aliases):
+                    warn(f"{label}: indexes results of parallel for_each '{ref}' by position — "
+                         f"parallel results arrive in completion order; match on a key "
+                         f"[parallel-index]")
+        for ref in sorted(bad_refs):
+            warn(f"{label}: vars.steps.{ref} matches no step in this playbook "
+                 f"(names map spaces/punctuation to '_') [step-ref]")
+
+        outside_sv = {k: v for k, v in args.items() if k != "step_variables"}
+        if any(re.search(r"\bvars\.result\b", t) for t in strings_in(outside_sv)):
+            warn(f"{label}: reads vars.result outside step_variables — that is whichever step ran "
+                 f"last, so it breaks when a step is inserted or branches converge; prefer "
+                 f"vars.steps.<Name> [vars-result]")
+
+        fe = args.get("for_each")
+        if isinstance(fe, dict) and not str(fe.get("item") or "").strip():
+            err(f"{label}: for_each with empty 'item' — fails at run time with CS-WF-3 "
+                f"[foreach-empty]")
+
+        if isinstance(args.get("conditions"), list):
+            targets = set(adj.get(s.get("uuid"), []))
+            for cond in args["conditions"]:
+                cu = iri_uuid(cond.get("step_iri", "")) if isinstance(cond, dict) else None
+                if cu in step_by_uuid and cu not in targets:
+                    err(f"{label}: condition '{cond.get('option')}' targets "
+                        f"'{step_by_uuid[cu].get('name')}' but no route connects them "
+                        f"[decision-route]")
+
+        if st_uuid == UPDATE_TYPE and "query" in args and "module" in args:
+            err(f"{label}: has Find Records arguments (query + module) on the Update Record "
+                f"stepType ...722 — Find Records is ...770 [update-shape]")
+
+        query = args.get("query")
+        if isinstance(query, dict) and "module" in args:
+            limit = query.get("limit")
+            if isinstance(limit, str) and "{{" in limit:
+                err(f"{label}: query.limit is a Jinja string — ignored, step returns 30 rows "
+                    f"[find-limit-string]")
+            elif isinstance(limit, int) and limit > 30 and "$limit=" not in str(args["module"]):
+                warn(f"{label}: query.limit={limit} but module has no '?$limit={limit}' — "
+                     f"only 30 rows come back [find-limit]")
+            for f in iter_filters(query.get("filters")):
+                op = f.get("operator")
+                boolean_isnull = op == "isnull" and str(f.get("value")).lower() in ("true", "false")
+                if op in ("isnull", "isnotnull") and "value" in f and not boolean_isnull:
+                    err(f"{label}: '{op}' filter on '{f.get('field')}' carries a 'value' key — "
+                        f"the API returns 400 (omit it; only isnull accepts \"true\"/\"false\") "
+                        f"[isnull-value]")
+                val, field = f.get("value"), str(f.get("field") or "")
+                if DATE_FIELD_RE.search(field):
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        err(f"{label}: date filter on '{field}' uses an epoch number — the API "
+                            f"needs an ISO string (DriverException 400) [date-epoch]")
+                    elif isinstance(val, str) and "timestamp()" in val:
+                        warn(f"{label}: date filter on '{field}' renders timestamp() — the API "
+                             f"needs an ISO string, e.g. arrow.utcnow().shift(days=-7).isoformat() "
+                             f"[date-epoch]")
+
+        if st_uuid == REF_TYPE:
+            child = wf_by_uuid.get(iri_uuid(args.get("workflowReference", "")))
+            if child is not None:
+                passed = set(args["arguments"]) if isinstance(args.get("arguments"), dict) else set()
+                declared = set(child.get("parameters") or [])
+                for p in sorted(passed - declared):
+                    warn(f"{label}: passes '{p}' but child '{child.get('name')}' does not declare it "
+                         f"in parameters — likely a renamed or misspelled argument [subpb-args]")
+                for p in sorted(declared - passed):
+                    warn(f"{label}: child '{child.get('name')}' declares '{p}' but it is not passed "
+                         f"[subpb-args]")
+
+        for pid in values_of_key(args, "parentstepid"):
+            if isinstance(pid, str) and "{{" not in pid and iri_uuid(pid) not in step_by_uuid:
+                warn(f"{label}: parentstepid points at a step not in this playbook "
+                     f"(copied from another playbook?) [parentstepid]")
+
+        if args.get("connector") == "code-snippet":
+            code = (args.get("params") or {}).get("python_function")
+            if isinstance(code, str):
+                check_code_snippet(label, code)
+
+        if st_uuid == SETVAR_TYPE and CONFIG_STEP_RE.search(name):
+            others = [t for o in steps if o is not s for t in strings_in(o.get("arguments"))]
+            for key in args:
+                if key == "step_variables":
+                    continue
+                pat = re.compile(r"vars\.(?:steps\.\w+\.)?" + re.escape(key) + r"\b|\[\s*['\"]"
+                                 + re.escape(key) + r"['\"]\s*\]")
+                if not any(pat.search(t) for t in others):
+                    warn(f"{label}: config key '{key}' is never read — changing it has no effect "
+                         f"[dead-config]")
+
+
+def check_workflow(wf, idx, valid_types, catalog, profile, wf_by_uuid=None):
     tag = f"workflow[{idx}] '{wf.get('name', '?')}'"
 
     for field in REQUIRED_WORKFLOW_FIELDS:
@@ -252,6 +533,7 @@ def check_workflow(wf, idx, valid_types, catalog, profile):
             warn(f"{tag}: workflow parameters {sorted(missing)} not exposed on start step "
                  f"(step_variables.input.params / inputVariables)")
 
+    check_runtime(wf, tag, steps, step_by_uuid, adj, wf_by_uuid or {})
     scan_placeholder_iris(wf)
 
 
@@ -260,8 +542,20 @@ def check_connector_step(tag, step_name, st_uuid, args, catalog, profile):
     label = f"{tag}: step '{step_name}' (connector '{connector}')"
 
     if st_uuid == EXTERNAL_CONN_TYPE:
-        if not args.get("config"):
-            err(f"{label}: external connector step missing 'config' UUID")
+        if args.get("config") in (None, "", "''"):
+            # Verified on 8.0.1: "" and "''" run with the connector's default config.
+            cfgs = [c for c in (profile or {}).get("configs", []) if c.get("connector") == connector]
+            if not profile:
+                why = "no instance profile to confirm a single default config"
+            elif len(cfgs) != 1 or not cfgs[0].get("default"):
+                why = f"instance has {len(cfgs)} config(s) for it" + (
+                    "" if any(c.get("default") for c in cfgs) else ", none marked default")
+            else:
+                why = None
+            if why:
+                warn(f"{label}: empty 'config' runs with the default configuration ({why}) — "
+                     f"pin a config UUID for response actions or multi-config connectors "
+                     f"[config-default]")
         if "name" not in args:
             warn(f"{label}: external connector step missing display 'name'")
 
@@ -300,11 +594,9 @@ def check_connector_step(tag, step_name, st_uuid, args, catalog, profile):
         elif connector in installed and args.get("version"):
             inst_ver = installed[connector].get("version")
             if inst_ver and args["version"] != inst_ver:
-                if connector in BUILTIN_CONNECTORS:
-                    warn(f"{label}: version '{args['version']}' != installed '{inst_ver}' "
-                         f"(platform connector — drift usually tolerated, verify operation exists)")
-                else:
-                    err(f"{label}: version '{args['version']}' != installed version '{inst_ver}'")
+                warn(f"{label}: version '{args['version']}' != installed '{inst_ver}' — runs "
+                     f"anyway (connector resolved by name), but use the installed version "
+                     f"[version-drift]")
         cfg_uuid = args.get("config")
         if cfg_uuid and UUID_RE.match(str(cfg_uuid)):
             match = [c for c in configs if c.get("uuid") == cfg_uuid]
@@ -315,10 +607,24 @@ def check_connector_step(tag, step_name, st_uuid, args, catalog, profile):
                     f"'{match[0].get('connector')}', not '{connector}'")
 
 
+def validate(doc, profile=None):
+    """Validate a loaded document; returns (errors, warnings). Used by the tests."""
+    del errors[:], warnings[:]
+    valid_types = load_valid_step_types()
+    catalog = load_connector_catalog()
+    workflows = find_workflows(doc)
+    wf_by_uuid = {w.get("uuid"): w for w in workflows}
+    for i, wf in enumerate(workflows):
+        check_workflow(wf, i, valid_types, catalog, profile, wf_by_uuid)
+    return list(errors), list(warnings)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Validate FortiSOAR playbook JSON")
     ap.add_argument("playbook")
     ap.add_argument("--profile", help="path to instance-profile.json (enables live-instance checks)")
+    ap.add_argument("--strict", action="store_true",
+                    help="treat warnings as errors (the delivery bar: 0 errors, 0 warnings)")
     args = ap.parse_args()
 
     try:
@@ -349,15 +655,16 @@ def main():
     if not catalog:
         warn("connector-operations.md not found — skipping connector catalog checks")
 
+    wf_by_uuid = {w.get("uuid"): w for w in workflows}
     for i, wf in enumerate(workflows):
-        check_workflow(wf, i, valid_types, catalog, profile)
+        check_workflow(wf, i, valid_types, catalog, profile, wf_by_uuid)
 
     for w in warnings:
         print(f"WARN : {w}")
     for e in errors:
         print(f"ERROR: {e}")
     print(f"\n{len(errors)} error(s), {len(warnings)} warning(s) across {len(workflows)} workflow(s)")
-    sys.exit(1 if errors else 0)
+    sys.exit(1 if errors or (args.strict and warnings) else 0)
 
 
 if __name__ == "__main__":

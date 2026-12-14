@@ -23,8 +23,10 @@ Separate three evidence classes in answers:
    configuration IDs, operation contracts, or serialization fields.
 3. **Live-tested:** an authorized run establishes import and runtime behavior.
 
-The existing skill/scripts record observations on **7.6.1**. They do not prove
-8.0.1 compatibility. Observed `403` responses depend on that account, roles, and
+The skill's scripts were live-tested on an **8.0.1-6095** instance: import,
+execution, discovery and connector install. That does not cover Generic LLM,
+agent, retry/timeout or concurrency behaviour — those remain documented only.
+Observed `403` responses depend on that account, roles, and
 environment; they are not proof of a universal API prohibition. Verify target
 version API documentation before adapting those observations.
 

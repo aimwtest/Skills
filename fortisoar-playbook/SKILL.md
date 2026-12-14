@@ -3,14 +3,28 @@ name: fortisoar-playbook
 description: Design, generate, and self-test FortiSOAR playbooks (workflow JSON). Use when the user mentions FortiSOAR, playbook, SOAR workflow, playbook collection, connector operations, playbook JSON import/export, or wants to automate a security process in FortiSOAR. Covers trigger setup, step types, routing, Jinja templating, instance connector discovery, static validation, live import-testing, and producing import-ready JSON.
 ---
 
-# FortiSOAR Playbook Builder — v2.8
+# FortiSOAR Playbook Builder — v2.11
 
 This skill helps design and generate FortiSOAR playbooks. Its bundled JSON/API
-guidance was developed for 7.6.x and tested against a 7.6.1 instance. It also
-includes **documentation-backed 8.0.1 AI guidance**, not a claim of live-tested
-8.0.1 import/runtime compatibility. Perform authorized live verification when
+guidance and scripts were live-tested against an **8.0.1 instance (build
+8.0.1-6095)** — import, execution, discovery, connector install and the runtime
+behaviour in `reference/pitfalls.md`. Its **8.0.1 AI guidance** (Generic LLM,
+agents) is documentation-backed, not live-tested. The condensed Playbooks Guide in
+`reference/` is the 7.6.1 edition. Perform authorized live verification when
 access is available; otherwise state that it was not performed. Reference
 material is bundled in `reference/`, `templates/`, and `scripts/`.
+
+**v2.11:** community runtime claims re-measured on the 8.0.1 dev instance
+(`reference/pitfalls.md` **8.0.1:** lines, new pitfall 38 on the Code Snippet sandbox); validator adds
+`code-isinstance-list`, `code-ascii`, `jinja-dunder`.
+
+**v2.10:** test plans prove step **output** with real known-bad values (Step 2,
+Step 4.5); empty connector `config` and version drift are verified to run (rule 8);
+designer grid layout (rule 3); `?` goes in descriptions/labels, not names (rule 4).
+
+**v2.9:** `fsr_validate.py` also checks runtime silent failures (playbooks that
+import, run green and do nothing) — see Step 4; `--strict` is the delivery bar.
+New `reference/pitfalls.md` and `reference/connector-responses.md`.
 
 **v2.8:** read `reference/fortisoar-8.0.1-ai.md` for Generic LLM, custom tool-calling
 loops, native agent entry points, timeout-only retries, concurrency, and AI demos.
@@ -30,7 +44,7 @@ be alphanumeric/space/underscore only (no `?`); `debug` defaults to `false`.
 (metadata source, install endpoint, async polling, permission probe). **v2.2:**
 missing-connector handling (install-then-discover with user approval);
 native-steps-first generation rule (Code Snippet = last resort). **v2.1:** every
-API endpoint verified against a live 7.6.1 instance; MCP added as a second
+API endpoint verified against a live 8.0.1 instance; MCP added as a second
 discovery method. **v2.0:** instance discovery (real connector versions + config
 UUIDs), clarification gate (no generation on vague requirements), agreed test plan
 before generation, automated static validation, guarded live import-test loop.
@@ -50,9 +64,10 @@ configuring FortiSOAR appliance infrastructure (that is ops, not playbook design
 For 8.0.1, Generic LLM, AI agent calls, or agentic demos, read
 `reference/fortisoar-8.0.1-ai.md` **before proposing an implementation**. Distinguish
 officially documented capabilities, the instance's installed content, and behavior
-actually tested here. A passing legacy validator or 7.6.1 script run does not
-prove 8.0.1 compatibility. Permission failures below are observations from the
-tested 7.6.1 account, not universal API restrictions across roles or versions.
+actually tested here. The scripts' live tests on 8.0.1 cover import, run and
+discovery mechanics — not Generic LLM, agent or retry/timeout behaviour. Permission
+failures below are observations from the tested 8.0.1 account, not universal API
+restrictions across roles or versions.
 
 Choose and label the requested pattern:
 - **LLM-assisted playbook:** Generic LLM `chat_completions` or `create_responses`
@@ -79,8 +94,16 @@ entitlement, or AI Agent Traceability guarantees.
 
 ## Reference material (read these before generating)
 
-This skill bundles six reference docs. **Always read the relevant ones before
+This skill bundles eight reference docs. **Always read the relevant ones before
 producing JSON** — FortiSOAR hard-fails on invalid structure.
+
+**When sources disagree, follow official.** Order of authority: (1) behaviour
+verified on the user's instance, (2) official Fortinet playbooks
+(`official-playbook-analysis.md`, `Sample Playbooks/OFFICIAL/`), (3) adapted
+community notes (`pitfalls.md`, `connector-responses.md` — measured on 8.0.0).
+If official playbooks do something, it is valid: never ERROR on it, at most WARN.
+Before relying on a community claim the official set can confirm or refute, check
+it there; say so when a rule rests on community notes alone.
 
 | File | Use for |
 |---|---|
@@ -90,6 +113,8 @@ producing JSON** — FortiSOAR hard-fails on invalid structure.
 | `reference/jinja-cookbook.md` | 50+ real production Jinja patterns (trigger input, params, REST request, step output, for_each item, picklist/fromIRI filters, arrow dates, list mutation, conditionals) harvested from 1367 official playbooks. Use as copy-paste templates. |
 | `reference/guide-condensed.md` | Concepts from the official Playbooks Guide: trigger types, variables & Jinja, routing/conditions, connector operations, error handling, best practices, step-result Jinja patterns. |
 | `reference/step-types-quickref.md` | One-page lookup: stepType UUID → label → argument skeleton + routing notes. Use for quick lookups while building. |
+| `reference/pitfalls.md` | 38 measured ways a playbook imports, runs green and is wrong (input data, wiring, loops, queries, triggers/write-back, verdicts, testing, Code Snippet sandbox) + pre-delivery checklist; **8.0.1:** lines are instance-verified. Read while designing and before delivery. |
+| `reference/connector-responses.md` | Live response shapes and parsing traps for FortiGuard, VirusTotal, AbuseIPDB, FortiAnalyzer, FortiDeceptor, CrowdStrike, RichText PDF and `extract_artifacts_new`. Read before writing code that scores a connector reply. |
 
 Templates live in `templates/`:
 - `skeleton-collection.json` — Shape A: collection export wrapper (most common import format).
@@ -111,10 +136,10 @@ env vars, or `<workspace>/.fortisoar/config.json` (see Step 0).
 | Script | Purpose |
 |---|---|
 | `scripts/fsr_discover.py` | Pull the instance profile (installed connectors + versions, configuration names/UUIDs, picklists) into `.fortisoar/instance-profile.json`. |
-| `scripts/fsr_validate.py` | Automate the Step 4 static checklist against a generated playbook JSON; with `--profile` also checks installed connectors, versions, and config UUIDs. Exit 1 on any ERROR. |
-| `scripts/fsr_import_test.py` | Import the playbook into the instance via API; optionally execute a test plan (create test data → trigger → poll → per-criterion pass/fail). Refuses production unless explicitly allowed. |
+| `scripts/fsr_validate.py` | Automate the Step 4 static checklist against a generated playbook JSON; with `--profile` also checks installed connectors, versions, and config UUIDs; also checks runtime silent failures (tagged `[tag]`). Exit 1 on any ERROR, or any WARN with `--strict`. Tests: `python3 -m unittest discover -s scripts/tests`. |
+| `scripts/fsr_import_test.py` | Import the playbook into the instance via API; optionally execute a test plan (create test data → trigger → poll → per-criterion pass/fail, including `step_output` checks on a step's returned data). Exit 2 + list of never-reached steps when the run stops unfinished (e.g. at a Manual Input). Refuses production unless explicitly allowed. |
 
-Endpoint note: all endpoints in these scripts were verified against a live 7.6.1
+Endpoint note: all endpoints in these scripts were verified against a live 8.0.1
 instance. Auth is `Authorization: API-KEY <key>`. If your version behaves
 differently, the instance's interactive API docs at `https://<host>/swagger` are
 ground truth — update the paths at the top of the affected script.
@@ -142,14 +167,18 @@ environment has FortiSOAR MCP servers configured.
    the key, never embed it in playbook JSON.
 3. Run `python3 scripts/fsr_discover.py` (add `--insecure` for self-signed dev
    certs). Review `.fortisoar/instance-profile.json` with the user: which
-   connectors are installed, which configs exist. Verified endpoints (7.6.1):
+   connectors are installed, which configs exist. Verified endpoints (8.0.1):
    `GET /api/integration/connectors/` (paged), `GET /api/integration/configuration/`
    (config UUIDs + health), `GET /api/3/picklists`. Auth header:
-   `Authorization: API-KEY <key>`.
+   `Authorization: API-KEY <key>`. The connectors list ignores `$limit` (30 rows
+   per page, verified 8.0.1) — follow `?page=N` until `nextPage` is null (the
+   script does), or ask by name: `?name=<slug>`. Never conclude a connector is
+   missing from one page. Re-run discovery when the profile predates connector
+   installs.
 
 **Method 2 — FortiSOAR MCP servers (when configured):**
 
-FortiSOAR 7.6.x exposes MCP endpoints (`/mcp/modules/`, `/mcp/soc/`,
+FortiSOAR 8.0.1 exposes MCP endpoints (`/mcp/modules/`, `/mcp/soc/`,
 `/mcp/utility/`, `/mcp/playbooks/`) with the same `Authorization: API-KEY <key>`
 header. If the user's agent config (e.g. `opencode.json` `mcp` section) has
 these configured, you can call MCP tools directly instead of the script —
@@ -167,7 +196,7 @@ only on a dev instance and only after explicit in-chat user approval. Installing
 pulls OS-level dependencies onto the appliance, so never auto-install, and never
 install on prod without the same explicit confirmation Step 4.5 requires.
 
-Verified API flow (verified end-to-end against a live 7.6.x dev instance):
+Verified API flow (verified end-to-end against a live 8.0.1 dev instance):
 
 1. **Fetch install metadata**: `POST /api/3/fetch_repo_content` with
    `{"path": "connectors/info/<name>_<version>/info.json"}` returns `name`,
@@ -248,14 +277,26 @@ Start (trigger) → [Set Variable] → [Connector: ...] → [Condition: ...]
 - Every playbook needs exactly one Start step and at least one End step.
 - Routes connect steps by UUID; the route `name` is `"<source> -> <target>"`.
 - Use Groups (note/block) to annotate sections; optional but recommended.
+- **Scoring table** (any playbook that reaches a verdict): each signal, its
+  weight and why, and the thresholds (`>= 4 MALICIOUS`, `>= 2 SUSPICIOUS`, else
+  CLEAN). Thresholds live in the Configuration step and are read from there.
+- **Result contract**: end with one Set Variable holding everything a later
+  email/ticket/report step needs — verdict + score breakdown, per-indicator
+  verdicts with reasons, a flat `actionable` list, actions performed vs only
+  recommended. Every path reaches it, including "nothing found".
 
 **B. The test plan** — how we will prove the playbook works in Step 4.5:
 
 | Element | Define |
 |---|---|
 | What to test | Scope: (a) import-only, (b) import + execute (default), (c) execute every branch |
-| Test data | You generate it: synthetic record JSON with field values matching what the playbook's Jinja reads; one dataset per condition branch where feasible. User confirms or overrides values that must mean something to a real connector (e.g. an IOC that scores malicious vs clean). Fallback: an existing record IRI in dev. |
-| Success criteria | Explicit pass/fail list, e.g. import OK → job status Finished → step "Enrich" Success → comment exists on record |
+| Scenarios | One per scoring path / branch, each with an **expected verdict**, plus an empty or malformed `sourcedata` case that must not crash. |
+| Test data | You generate it: synthetic record JSON with field values matching what the playbook's Jinja reads. Use **real known-bad values** so lookups genuinely fire — EICAR MD5 `44d88612fea8a8f36de82e1278abb02f` / SHA-256 `275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f`, a currently listed Tor exit node. An invented hash returns "not found" and proves nothing. User confirms or overrides. Fallback: an existing record IRI in dev. |
+| Success criteria | Explicit pass/fail list that checks **output**, not just completion: import OK → job Finished → `step_output` "Enrich" `data.av_cate` = `EICAR_TEST_FILE` → record field / comment as expected. "Job finished" alone passes a playbook that did nothing. |
+
+When a scenario fails, decide whether the playbook or the expectation is wrong —
+do not bend the scoring to make a bad expectation pass. (Adapted from
+git-Jimit/fortisoar-playbook-builder `planning.md`, MIT.)
 
 Trigger drives test data:
 
@@ -286,8 +327,11 @@ unless the user asks for a bare single playbook.
    - NEVER use `ee73e569-...` (it is a parent type, not usable on steps).
    - Watch the last-digit trap: `b593663d-...-770` = Find Records, `b593663d-...-722` = Update Record.
 3. **Coordinates**: `top` and `left` are **strings**, not numbers (e.g. `"40"`,
-   not `40`). Same for group `height`/`width`. Convention: Start at `top:"40",
-   left:"40"`; flow rightward (`left += 400`) and downward (`top += 200`).
+   not `40`). Same for group `height`/`width`. Use the designer grid the official
+   playbooks use: `left = 125 + 175 × column`, `top = 30 + 135 × row` (Start at
+   `top:"30", left:"125"`). The main flow goes down one column, one row per step;
+   branches go in columns to the right; no two steps share a position (when you
+   insert a step, shift everything below by 135).
 4. **Cross-references & step names**: steps reference each other via IRI built from
    the target's `uuid`: `/api/3/workflow_steps/<uuid>`. Routes' `sourceStep`/`targetStep`, the
    workflow's `triggerStep`, the Condition step's `step_iri`, the Call-Playbook's
@@ -296,7 +340,12 @@ unless the user asks for a bare single playbook.
    `?` in a Condition step name (e.g. "Compromised?") is rejected by FortiSOAR;
    name it "Compromised" (or "Is Compromised") instead. Jinja references the step
    by name with spaces mapped to underscores (`vars.steps.<StepName>`), so keep
-   names short, unique, and free of punctuation.
+   names short, unique, and free of punctuation. (`-` and `()` do import — official
+   playbooks use them — so the validator raises ERROR only for `?`, WARN otherwise.)
+   Put the question where people read it instead: the step's `description`
+   ("Did the sandbox return a verdict?") and the Decision `option` / route `label`
+   ("Found?", "Not found (default)!") accept `?`, `!`, `-`, `()`, `:` and `/`
+   (verified on 8.0.1: imported, stored unchanged, routed correctly).
 5. **Jinja templating**: use `{{vars.<name>}}` for variables,
    `{{vars.input.records[0].<field>}}` for trigger record fields,
    `{{vars.input.params['<name>']}}` for declared parameters,
@@ -308,19 +357,30 @@ unless the user asks for a bare single playbook.
    for manual button forms).
 7. **Picklists**: reference by IRI `/api/3/picklists/<uuid>`. Use real UUIDs from
    the instance profile (Step 0) when available; otherwise common ones are in the
-   schema reference. If you don't know a picklist UUID, use a placeholder
-   comment `"TODO: replace with correct picklist IRI for <value>"` and tell the
-   user to look it up in their FortiSOAR instance.
+   schema reference. If you don't know a picklist UUID, resolve it by name at run
+   time with the `picklist` filter — `"{{ 'AlertStatus' | picklist('Closed', '@id') }}"`
+   — and tell the user the list/item names must exist on their instance. Never
+   write a `TODO` placeholder IRI (it causes the misleading "already exists"
+   import error — see Step 4).
 8. **Connector calls**: look up the connector in `reference/connector-operations.md`
    to get the exact `connector` slug, `operation`, `operationTitle`, `version`, and
    the `params` keys (parameter names + which are required). Include `connector`,
    `operation`, `operationTitle`, `version`, `params`, `step_variables`. For external
    connectors add `name` (display name), `config`, `pickFromTenant: false`.
-   - **Config binding (v2)**: `config` MUST be the UUID of a real configuration
+   - **Config binding (v2)**: `config` should be the UUID of a real configuration
      from `.fortisoar/instance-profile.json` (or harvested from a user-provided
-     export). `version` MUST match the installed version in the profile. If the
+     export), and `version` the installed version in the profile. If the
      connector is not in the profile's installed list, STOP and tell the user —
      do not generate the step with guessed values.
+   - **Empty config / version drift (verified 8.0.1)**: `"config": ""` (or `"''"`,
+     the form 355 official steps use) runs with the connector's **default**
+     configuration, and a `version` that is not installed still runs — FortiSOAR
+     resolves the connector by name. So an empty config is acceptable for
+     read-only lookups/utilities when the connector has exactly one config and it
+     is the default (portable across instances). Pin a UUID for response actions
+     (block, isolate, close) and whenever the connector has several configs —
+     on MSSP instances the default is some other client's device. The validator
+     reports these as `config-default` / `version-drift` WARNs.
    - **Slug accuracy**: the GitHub repo may be `connector-<slug>` but the playbook
      `connector` field uses the manifest `name` (e.g. `virustotal-premium`). A few
      built-in connectors (`cyops_utilities`, `smtp`, `ssh`, `exchange`, `slack`,
@@ -385,15 +445,46 @@ python3 scripts/fsr_validate.py <playbook.json> --profile .fortisoar/instance-pr
       required params present.
 - [ ] **No `TODO` or placeholder text inside `/api/3/...` IRIs** — every picklist
       IRI, connector config, or step IRI must be either a real UUID or a Jinja
-      expression. Invalid `/api/3/picklists/TODO-*` IRIs cause a misleading
+      expression (a connector `config` may also be empty — rule 8). Invalid `/api/3/picklists/TODO-*` IRIs cause a misleading
       "Some of the Playbooks already exist" import error.
 - [ ] **Every stepType UUID verified character-by-character** against
       `step-types-quickref.md`. A single-character typo (e.g. `472b` vs `472f`)
       produces an unrecognized step type and the same misleading import error.
 - [ ] **(with `--profile`)** Connector installed on the instance, `version` matches
       installed version, `config` UUID exists in the instance's configurations.
+      Version drift and an empty config run (rule 8) → `version-drift` /
+      `config-default` WARN, silenced when the profile shows one default config.
+
+**Runtime silent failures (v2.9)** — these import cleanly and run green, so a live
+test that only checks "job finished" misses them. Each message ends in its tag:
+
+| Tag | Sev | Catches |
+|---|---|---|
+| `find-data` | ERROR | `vars.steps.<FindRecords>.data` — Find Records returns the list itself |
+| `foreach-empty` | ERROR | `for_each` with empty `item` (CS-WF-3) |
+| `decision-route` | ERROR | Decision condition whose target has no route from the Decision |
+| `update-shape` | ERROR | `query`+`module` on Update Record `...722` (meant Find Records `...770`) |
+| `find-limit-string` / `find-limit` | ERROR / WARN | Jinja string in `query.limit`; `limit > 30` without `?$limit=N` in `module` (30 rows return) |
+| `isnull-value` | ERROR | `isnotnull`/`isnull` filter carrying a `value` (400) — only `isnull` + `"true"/"false"` is valid |
+| `date-epoch` | ERROR / WARN | Date filter with an epoch number / a `timestamp()` expression — use ISO strings |
+| `step-name` | ERROR / WARN | `?` in a step name / other punctuation |
+| `step-ref` | WARN | `vars.steps.<Ref>` matching no step (typo, or a space not mapped to `_`) |
+| `parallel-index` | WARN | Parallel `for_each` results read by position — they arrive in completion order |
+| `subpb-args` | WARN | Reference-a-Playbook arguments vs the child's `parameters` (child in same file) |
+| `vars-result` | WARN | `vars.result` outside `step_variables` — reads whichever step ran last |
+| `dead-config` | WARN | Key in a "Configuration"/"Settings" Set Variable that nothing reads |
+| `config-default` / `version-drift` | WARN | Empty `config` (runs with the default config — pin a UUID for response actions or several configs); `version` ≠ installed (runs, resolved by name) |
+| `cycle`, `parentstepid`, `desc-length` | WARN | Route loops; `parentstepid` copied from another playbook; description > 255 chars |
+| `code-*` | WARN | Code Snippet: builtins missing from the sandbox (`set`, `any`, `enumerate`, `max` … — NameError on 8.0.1) or `lambda` (works on 8.0.1, rejected on 8.0.0), bare `isinstance(x, list)` (`list` is a function), printing `json.dumps` of rendered data without `ensure_ascii=False` (emoji → bare 500), not exactly one `print`, missing `true, false, null = True, False, None`, `unquote` on `urlencode`d data, whole record/`sourcedata` rendered into code |
+| `jinja-dunder` | WARN | `__name__`-style dunder in a Jinja template (CS-WF-45) |
+
+Then walk the **pre-delivery checklist in `reference/pitfalls.md`** — it covers
+what the validator cannot see (skipped-step guards, write-back conflicts,
+placeholder outcomes, honest coverage, test values).
 
 Fix every ERROR and re-run until clean. Review WARNs and fix or justify each.
+**Before final delivery run with `--strict`** (WARNs fail too); any WARN you keep
+must be named in the delivery message with the reason.
 
 ### Step 4.5 — Live import test (when API access exists)
 
@@ -404,7 +495,7 @@ python3 scripts/fsr_import_test.py <playbook.json> --run \
     --test-plan .fortisoar/test-plan-<name>.json --regen-uuids
 ```
 
-Verified mechanics (7.6.1): import is direct CRUD (`POST /api/3/workflow_collections`
+Verified mechanics (8.0.1): import is direct CRUD (`POST /api/3/workflow_collections`
 + `POST /api/3/workflows` with nested steps/routes — the import-wizard endpoints
 `/api/import/` + `import_jobs` acknowledge but never process via API); execution is
 `POST /api/triggers/1/notrigger/<wf-uuid>`; polling is
@@ -421,7 +512,13 @@ Verified mechanics (7.6.1): import is direct CRUD (`POST /api/3/workflow_collect
 2. **Execute** — with `--run`, the script creates the test data, triggers the
    playbook, polls execution, and prints **per-criterion PASS/FAIL**. A failed
    criterion means the playbook (or the test data) is wrong — diagnose, fix,
-   re-run. Do not declare success on "it imported" alone.
+   re-run. Do not declare success on "it imported" alone, nor on "job finished"
+   alone — include `step_output` criteria on the steps that carry the verdict.
+   **Exit 2 / `INCOMPLETE`** means the run stopped unfinished (typically
+   `awaiting` a Manual Input, which cannot be resumed over the API): report the
+   listed never-reached steps, ask the user to complete the input once in the GUI,
+   and do not call the playbook end-to-end tested. Appliances cap daily playbook
+   actions (`CS-WF-38`) — run one scenario per branch, not the same one repeatedly.
 3. **Guardrails** — target only the instance from Step 0 marked `"environment":
    "dev"`. If the user explicitly asks to test against production, get explicit
    in-chat confirmation, then pass `--allow-production`. **Do not auto-cleanup** —
@@ -484,7 +581,7 @@ Tell the user:
 
 The #1 trap when fixing a playbook is re-importing it as a brand-new copy.
 The bundled direct-CRUD scripts have no verified in-place update path with the
-tested 7.6.1 account: a deleted
+tested 8.0.1 account: a deleted
 collection/workflow is soft-deleted and keeps reserving **both its name and its
 UUID**, so re-importing — especially with `--regen-uuids` — spawns a fresh
 duplicate and the collection name gains a random `(xxxxxx)` suffix. The script
@@ -529,7 +626,7 @@ re-target the same playbook.
 - Scripts mark the instance `environment`; treat `"prod"` as import-only with
   explicit per-run user confirmation.
 
-**Permissions the API key needs** (verified against 7.6.1; assign to a dedicated
+**Permissions the API key needs** (verified against 8.0.1; assign to a dedicated
 service user):
 
 **Minimum roles (verified end-to-end): `Playbook Administrator` + `SOC Analyst`.**
@@ -595,12 +692,70 @@ and field surveys. Consult it when you need a real-world example of a pattern.
 
 ## Changelog
 
+**v2.11** — Re-measured the runtime-only claims from
+git-Jimit/fortisoar-playbook-builder (MIT; measured on 8.0.0) on the 8.0.1 dev
+instance (8.0.1-6095) with two batches of throwaway read-only probe playbooks (removed
+afterwards). Confirmed: parallel `for_each` returns in completion order
+(FortiGuard, 10 indicators) while sequential keeps input order; Find Records
+returns 30 rows unless `module` has `?$limit=N` (integer or Jinja `query.limit`
+alone is ignored); epoch date filters and `isnotnull` + `value` return 400;
+empty `for_each` fails with CS-WF-3; Find Records has no `.data`; `vars.result`
+holds the previous step; `default()` keeps `null`; undefined passes `is sequence`.
+Refined: emoji fail with a bare 500 only when *printed* as `\ud83d` escapes
+(`json.dumps` default) — `ensure_ascii=False` fixes it; an unguarded read of a
+skipped step renders `""` instead of erroring (still silent, guard kept); a 200 KB
+snippet runs. New: the sandbox lacks `set`/`any`/`all`/`enumerate`/`sum`/`type`/
+`eval`/`reversed`/`map`/`filter`/`max`/`min` (NameError), `lambda` works, `list`
+is a function so `isinstance(x, list)` raises, two prints concatenate, and a
+`__dunder__` in Jinja fails with CS-WF-45. `fsr_validate.py` gains WARNs
+`code-isinstance-list`, `code-ascii`, `jinja-dunder` and clearer `code-banned`
+wording; official-corpus error totals unchanged (154 / 2). 10 tests added (83).
+**Version correction:** the dev instance is and always was **8.0.1-6095**
+(`GET /api/version`), not 7.6.1 — every "verified 7.6.1" label in the skill,
+scripts, `fortisoar-8.0.1-ai.md` and the version-evidence eval was relabelled
+8.0.1. Generic LLM / agent features remain documented-only.
+
+**v2.10** — Verified live on the 8.0.1 dev instance with throwaway probe
+playbooks (removed afterwards): `"config": ""` and `"''"` run with the default
+configuration, a non-installed `version` (4.0.0 vs 4.2.0) still runs, and `?`/`!`/
+`()` survive in step descriptions, Decision options and route labels. So
+`fsr_validate.py` no longer raises "missing 'config' UUID" or version mismatch as
+ERROR — they are `config-default` / `version-drift` WARNs (`config-default`
+silenced when the profile shows a single default config); official-corpus errors
+drop 574 → 154 (Sample) and 29 → 2 (UseCase). The connectors list ignores `$limit`
+but pages with `?page=N`/`nextPage` (Jimit saw `$page` ignored on 8.0.0);
+`fsr_discover.py` was already correct. `fsr_import_test.py`: `step_output`
+criteria (path + equals/contains/not-empty on a step's result), `step_status` now
+checks the named step instead of substring-matching the log, runs without a record
+when the plan gives none, and an unfinished run (`awaiting` Manual Input) exits 2
+listing never-reached steps (unit-tested; not live-tested, to avoid leaving a
+stuck run). Step 2 adds a scoring table, a result contract, expected verdicts per
+scenario, real known-bad test values and output-based criteria. Rule 3 uses the
+official designer grid (125 + 175 × col, 30 + 135 × row — measured on the corpus).
+Planning/test guidance adapted from git-Jimit/fortisoar-playbook-builder (MIT).
+21 tests total added across `scripts/tests/`. Source precedence made explicit under
+"Reference material": instance-verified > official playbooks > community notes.
+
+**v2.9** — `fsr_validate.py` gains 22 runtime silent-failure checks adapted from
+[git-Jimit/fortisoar-playbook-builder](https://github.com/git-Jimit/fortisoar-playbook-builder)
+(MIT, © 2026 Jimit Patel), a `--strict` flag (WARN = fail) for delivery, a
+`validate(doc)` function, and 52 unit tests (`scripts/tests/`). Severities were
+calibrated on 1,367 official playbooks: no ERROR check fires on official content,
+which overturned four upstream claims — description > 255 chars, undeclared
+sub-playbook arguments and `-`/`()` in step names all import (now WARN), `isnull`
+with `"true"/"false"` is valid, and `vars.result` outside `step_variables` reads the
+previous step (WARN: fragile, not empty). Added `reference/pitfalls.md` (37
+silent-failure pitfalls + pre-delivery checklist, linked from Step 4) and
+`reference/connector-responses.md` (live reply shapes), both adapted from the same
+repo. Rule 7 now resolves unknown picklists with the `picklist` filter instead of a
+`TODO` placeholder, which contradicted the Step 4 checklist.
+
 **v2.8** — Added source-backed 8.0.1 AI reference and three regression cases.
 Distinguishes LLM-assisted calls, custom validated tool loops, and native agentic
 entry points. Documents Generic LLM operations, timeout-only retries, bounded
 parallel loops, organizational context, trace/privacy boundaries, and conceptual
 brute-force demos. Requires manifests/target-version exports rather than guessed
-JSON fields. Keeps 7.6.1 observations separate from documented 8.0.1 capabilities;
+JSON fields. Keeps live-tested observations separate from documented 8.0.1 AI capabilities;
 runtime scripts and connector catalog are unchanged.
 
 **v2.7** — Addressed "import as new on every fix": a fix must update the existing
@@ -624,7 +779,7 @@ alphanumerics, spaces, and underscores — `?` and other punctuation are rejecte
 (renamed the "Compromised?"-style Condition names); (3) `debug` is documented to
 default to `true`.
 
-**v2.3** — Connector install verified end-to-end on a live 7.6.x dev instance:
+**v2.3** — Connector install verified end-to-end on a live 8.0.1 dev instance:
 metadata via `POST /api/3/fetch_repo_content` (`connectors/info/<name>_<ver>/info.json`
 carries `rpm_name`; the `content-hub/` tree does not), install via
 `POST /api/integration/install-connector/` (async; poll
@@ -648,7 +803,7 @@ dev with explicit user approval. New
 generation rule 9: native step types + Jinja first, built-in utility connectors
 second, Code Snippet last resort with mandatory justification.
 
-**v2.1** — All endpoints verified against a live 7.6.1 instance. Discovery now
+**v2.1** — All endpoints verified against a live 8.0.1 instance. Discovery now
 uses `/api/integration/connectors/` + `/api/integration/configuration/` (with
 config health). Import-test rewritten to direct CRUD (`POST /api/3/workflows`
 nested) after finding the import-wizard endpoints don't process API calls;
